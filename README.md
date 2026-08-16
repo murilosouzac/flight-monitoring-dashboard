@@ -116,6 +116,8 @@ This project was built to explore how far a serverless, zero-cost stack (GitHub 
 - Responsive dashboard with airport and airline filtering
 - Flight history tracking with delay calculations
 - Continuous data synchronization — no manual intervention
+- Interactive bar charts for airport movement (arrivals vs departures)
+- Interactive route map with Leaflet — lines weighted by flight volume
 - Dual deployment (GitHub Pages + Vercel)
 
 ---
@@ -291,7 +293,7 @@ The ETL pipelines run automatically via scheduled GitHub Actions workflows, keep
 - [x] Responsive dashboard
 - [x] GitHub Pages deployment
 - [x] Vercel deployment
-- [ ] Interactive charts
+- [x] Interactive charts
 - [ ] Airport statistics
 - [ ] Advanced search
 - [ ] User authentication
