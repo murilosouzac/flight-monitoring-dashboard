@@ -12,7 +12,6 @@
 
 ![Status](https://img.shields.io/badge/status-completed-brightgreen)
 
-
 </p>
 
 <p align="center">
@@ -64,6 +63,7 @@
 - [Features](#features)
 - [Technology Stack](#technology-stack)
 - [Architecture](#architecture)
+- [Workflows](#workflows)
 - [Challenges & Solutions](#challenges--solutions)
 - [Project Structure](#project-structure)
 - [Getting Started](#getting-started)
@@ -78,7 +78,7 @@
 
 Flight Monitoring Dashboard automatically collects, processes, stores, and visualizes flight data from Brazil's SIROS/ANAC public API.
 
-The project implements a full ETL pipeline orchestrated by scheduled GitHub Actions workflows, with Python handling extraction and transformation, and Supabase (PostgreSQL) as the persistence layer. The result is a responsive dashboard that stays continuously synchronized with the latest available flight data — no manual updates required.
+The project implements a full ETL pipeline orchestrated by two scheduled GitHub Actions workflows: one for real-time daily data from the SIROS API, and another for monthly historical imports from ANAC's VRA (Voo Regular Ativo) dataset. Python handles extraction and transformation; Supabase (PostgreSQL) serves as the persistence layer. The result is a responsive dashboard that stays continuously synchronized with the latest available flight data — no manual updates required.
 
 This project was built to explore how far a serverless, zero-cost stack (GitHub Actions + Supabase free tier) can go in delivering a production-like automated data pipeline.
 
@@ -106,11 +106,15 @@ This project was built to explore how far a serverless, zero-cost stack (GitHub 
 
 # Features
 
-- Automated ETL pipeline with scheduled execution
+- Automated ETL pipeline with scheduled execution (4× per day)
+- Monthly historical data import from ANAC VRA dataset
 - SIROS/ANAC REST API integration
-- Supabase PostgreSQL as the data layer
+- Supabase PostgreSQL as the data layer with idempotent upserts
+- In-flight deduplication before each batch insert
+- Execution logging with status tracking (`concluido`, `erro_parcial`, `erro_critico`)
+- Workflow concurrency control to prevent duplicate pipeline runs
 - Responsive dashboard with airport and airline filtering
-- Flight history tracking
+- Flight history tracking with delay calculations
 - Continuous data synchronization — no manual intervention
 - Dual deployment (GitHub Pages + Vercel)
 
@@ -120,11 +124,11 @@ This project was built to explore how far a serverless, zero-cost stack (GitHub 
 
 | Layer | Technology |
 | ------ | ---------- |
-| Backend | Python 3.12 |
-| Automation | GitHub Actions (scheduled workflows) |
+| ETL Scripts | Python 3.12 |
+| Automation | GitHub Actions (2 scheduled workflows) |
 | Database | Supabase (PostgreSQL) |
 | Frontend | HTML5, CSS3, JavaScript |
-| Data Source | SIROS / ANAC API |
+| Data Sources | SIROS API (real-time), ANAC VRA (historical) |
 | Deployment | GitHub Pages, Vercel |
 | Version Control | Git & GitHub |
 
@@ -133,34 +137,64 @@ This project was built to explore how far a serverless, zero-cost stack (GitHub 
 # Architecture
 
 ```text
-SIROS/ANAC API
-       │
-       ▼
-GitHub Actions
-(Scheduled ETL)
-       │
-       ▼
-Python Pipeline
-       │
-       ▼
-Supabase PostgreSQL
-       │
-       ▼
-Web Dashboard
-(GitHub Pages / Vercel)
+┌─────────────────────────────────────────────────┐
+│              GitHub Actions                     │
+│                                                 │
+│  ┌─────────────────┐   ┌─────────────────────┐  │
+│  │ update-flights  │   │ importar-historico  │  │
+│  │  4× per day     │   │  monthly (day 3)    │  │
+│  └────────┬────────┘   └──────────┬──────────┘  │
+│           │                       │             │
+└───────────┼───────────────────────┼─────────────┘
+            │                       │
+            ▼                       ▼
+      SIROS API              ANAC VRA CSV
+   (real-time data)       (historical data)
+            │                       │
+            └──────────┬────────────┘
+                       │
+                  Python ETL
+              (extract, transform,
+               deduplicate, upsert)
+                       │
+                       ▼
+             Supabase PostgreSQL
+            (voos + historico_vra
+              + execucoes log)
+                       │
+                       ▼
+              Web Dashboard
+          (GitHub Pages / Vercel)
 ```
 
-The pipeline runs on a schedule via GitHub Actions, fetching flight data from the SIROS/ANAC API, processing it with Python, and persisting it to Supabase PostgreSQL. The dashboard reads from this database and stays in sync automatically, with no server to maintain.
+Two independent workflows feed a shared Supabase database. The real-time pipeline runs four times a day and inserts the current day's flights from the SIROS API. The historical pipeline runs on the 3rd of each month and imports the previous month's VRA file from ANAC, including delay calculations for each flight.
+
+---
+
+# Workflows
+
+| Workflow | Schedule | Script | Source | Table |
+|---|---|---|---|---|
+| `update-flights.yml` | 4× per day (06h, 09h, 12h, 18h BRT) | `fetch_flights.py` | SIROS API | `voos` |
+| `importar-historico.yml` | Monthly — day 3 (06h BRT) | `fetch_historico_anac.py` | ANAC VRA CSV | `historico_vra` |
+
+Both workflows support `workflow_dispatch` for manual execution. The historical workflow accepts an optional `ano_mes` input (format: `YYYY-MM`) to import a specific month on demand.
 
 ---
 
 # Challenges & Solutions
 
-**Challenge:** Supabase's free tier pauses the database after a period of inactivity, which would break the "always synchronized" premise of the dashboard.
+**Challenge 1 — Supabase free tier pauses after inactivity.**
 
-**Solution:** Documented the limitation transparently (see [Known Limitations](#known-limitations)) and outlined two production-ready mitigations: upgrading to a paid tier, or adding a scheduled keep-alive ping as part of the existing GitHub Actions workflow — reusing infrastructure already in place rather than adding a new service.
+The real-time pipeline runs 4× per day, which keeps the database active during normal operation. The limitation is documented transparently (see [Known Limitations](#known-limitations)), with two production-ready mitigations outlined: upgrading to a paid tier, or adding a keep-alive ping to the existing workflow.
 
-This reflects a deliberate trade-off: keeping the project fully free-tier while being explicit about what changes in a real production deployment.
+**Challenge 2 — ANAC VRA files use inconsistent encoding and column naming.**
+
+The CSV files from ANAC mix UTF-8 and latin-1 encodings across months, and column names contain special characters that vary depending on the encoding pass (`"situação voo"` vs `"situaÃ§Ã£o voo"`). The pipeline handles this by attempting UTF-8 first and falling back to latin-1, stripping BOM characters, and resolving column names through a multi-alias mapping table rather than relying on exact string matches.
+
+**Challenge 3 — The SIROS API can return duplicate records for the same flight.**
+
+Handled with two layers of protection: in-memory deduplication before the batch is sent (keyed on the same composite fields as the database constraint), and idempotent upsert on conflict — so even if a duplicate slips through, the database remains consistent.
 
 ---
 
@@ -171,19 +205,18 @@ flight-monitoring-dashboard/
 │
 ├── .github/
 │   └── workflows/
+│       ├── update-flights.yml       # real-time pipeline (4× per day)
+│       └── importar-historico.yml   # historical import (monthly)
+│
+├── data/
+│   └── airports.json                # airport reference data
 │
 ├── scripts/
-│   └── fetch_flights.py
-│
-├── sql/
-│
-├── public/
+│   ├── fetch_flights.py             # SIROS API → Supabase (voos)
+│   └── fetch_historico_anac.py      # ANAC VRA CSV → Supabase (historico_vra)
 │
 ├── index.html
-├── style.css
-├── script.js
 ├── requirements.txt
-├── schema.sql
 └── README.md
 ```
 
@@ -205,7 +238,26 @@ cd flight-monitoring-dashboard
 pip install -r requirements.txt
 ```
 
-Configure the required environment variables and run the data collection script.
+## Configuration
+
+The pipeline is configured via GitHub Secrets and Variables:
+
+| Name | Type | Description |
+|---|---|---|
+| `SUPABASE_URL` | Secret | Your Supabase project URL |
+| `SUPABASE_SERVICE_KEY` | Secret | Supabase service role key |
+| `AIRPORTS` | Variable | Comma-separated ICAO codes (e.g. `SBCA,SBGR,SBCT`) |
+
+To run a script locally, export the variables and run:
+
+```bash
+export SUPABASE_URL=...
+export SUPABASE_SERVICE_KEY=...
+export AIRPORTS=SBCA,SBGR
+
+python scripts/fetch_flights.py
+python scripts/fetch_historico_anac.py  # optional: ANO_MES=2026-05
+```
 
 ---
 
@@ -216,14 +268,14 @@ Live on both:
 - GitHub Pages
 - Vercel
 
-The ETL pipeline runs automatically via scheduled GitHub Actions workflows, keeping the dashboard synchronized with the latest available flight data.
+The ETL pipelines run automatically via scheduled GitHub Actions workflows, keeping the dashboard synchronized with the latest available flight data.
 
 ---
 
 # Known Limitations
 
-- Supabase's free tier automatically pauses the database after a period of inactivity. If the live demo appears unresponsive, the database may need a few seconds to resume, or manual reactivation via the Supabase dashboard.
-- In production, this would be mitigated by upgrading to a paid tier or adding a scheduled keep-alive ping to the existing GitHub Actions workflow.
+- Supabase's free tier automatically pauses the database after a period of inactivity. If the live demo appears unresponsive, the database may need a few seconds to resume, or manual reactivation via the Supabase dashboard. In production, this would be mitigated by upgrading to a paid tier or adding a scheduled keep-alive ping to the existing GitHub Actions workflow.
+- ANAC VRA files for the current month are only published after the month closes, so the historical pipeline always targets the previous month.
 
 ---
 
@@ -231,7 +283,10 @@ The ETL pipeline runs automatically via scheduled GitHub Actions workflows, keep
 
 - [x] SIROS/ANAC API integration
 - [x] Automated ETL pipeline
-- [x] GitHub Actions workflows
+- [x] Monthly historical data import (VRA)
+- [x] GitHub Actions workflows with concurrency control
+- [x] Idempotent upserts with deduplication
+- [x] Execution logging with status tracking
 - [x] Supabase integration
 - [x] Responsive dashboard
 - [x] GitHub Pages deployment
