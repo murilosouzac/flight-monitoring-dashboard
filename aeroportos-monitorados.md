@@ -1,10 +1,11 @@
-#  Aeroportos Monitorados
+# Aeroportos Monitorados
 
 ## Quantidade
 
-- Total de aeroportos cadastrados: **41**
+- Total de aeroportos cadastrados: **40**
 - Fonte dos dados: **SIROS / ANAC**
 - Identificação utilizada: **ICAO**
+- Arquivo de origem: `data/airports.json` (o pipeline coleta todos eles por padrão)
 
 ## Aeroportos
 

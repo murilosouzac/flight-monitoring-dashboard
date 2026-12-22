@@ -32,14 +32,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Instalar dependências
-        run: pip install requests supabase
+        run: pip install -r requirements.txt
 
       - name: Importar VRA histórico
         run: python scripts/fetch_historico_anac.py
         env:
-          AIRPORTS:             ${{ vars.AIRPORTS || 'SBCA,SBGR,SBSP,SBCT,SBGL,SBBR,SBFL,SBPA,SBSV,SBFZ' }}
-          SUPABASE_URL:         ${{ secrets.SUPABASE_URL }}
+          AIRPORTS: ${{ vars.AIRPORTS }}
+          # Opcional: meses de histórico mantidos no banco (vazio/0 = mantém tudo)
+          VRA_MESES_RETENCAO: ${{ vars.VRA_MESES_RETENCAO }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-          ANO_MES:              ${{ github.event.inputs.ano_mes }}
+          ANO_MES: ${{ github.event.inputs.ano_mes }}

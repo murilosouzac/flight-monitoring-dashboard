@@ -180,9 +180,15 @@
 .route-popup b { color: var(--accent); }
   </style>
   
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js"
+          integrity="sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ"
+          crossorigin="anonymous"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
+        crossorigin="anonymous" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
+          crossorigin="anonymous"></script>
 </head>
 <body>
   
@@ -349,7 +355,8 @@
       <div class="stat-card"><div class="st-lbl">Total de voos</div><div class="st-val" id="h-total">—</div></div>
       <div class="stat-card"><div class="st-lbl">Realizados</div><div class="st-val" id="h-real">—</div><div class="st-sub" id="h-real-pct"></div></div>
       <div class="stat-card"><div class="st-lbl">Cancelados</div><div class="st-val" id="h-canc">—</div><div class="st-sub" id="h-canc-pct"></div></div>
-      <div class="stat-card"><div class="st-lbl">Atraso médio (partida, realizados)</div><div class="st-val" id="h-atraso">—</div><div class="st-sub">minutos · negativo = adiantado</div></div>
+      <div class="stat-card"><div class="st-lbl">Pontualidade nas partidas</div><div class="st-val" id="h-pont-p">—</div><div class="st-sub" id="h-pont-p-sub">até 15 min de atraso</div></div>
+      <div class="stat-card"><div class="st-lbl">Pontualidade nas chegadas</div><div class="st-val" id="h-pont-c">—</div><div class="st-sub" id="h-pont-c-sub">até 15 min de atraso</div></div>
     </div>
 
     
@@ -361,10 +368,10 @@
         <thead><tr>
           <th>Voo</th><th>Companhia</th><th>Data</th>
           <th>Origem</th><th>Destino</th>
-          <th>Atraso Partida</th><th>Situação</th>
+          <th>Atraso Partida</th><th>Atraso Chegada</th><th>Situação</th>
         </tr></thead>
         <tbody id="tbody-historico">
-          <tr><td colspan="7" class="empty">Selecione um aeroporto e mês para consultar o histórico.</td></tr>
+          <tr><td colspan="8" class="empty">Selecione um aeroporto e mês para consultar o histórico.</td></tr>
         </tbody>
       </table>
     </div>
@@ -381,11 +388,11 @@
     <div class="table-wrap">
       <table>
         <thead><tr>
-          <th>Concluído em (BRT)</th><th>Aeroportos</th>
+          <th>Início (BRT)</th><th>Duração</th><th>Aeroportos</th>
           <th>Processados</th><th>Lotes</th><th>Erros</th><th>Status</th>
         </tr></thead>
         <tbody id="tbody-pipeline">
-          <tr><td colspan="6" class="empty">Clique em Atualizar para carregar o log.</td></tr>
+          <tr><td colspan="7" class="empty">Clique em Atualizar para carregar o log.</td></tr>
         </tbody>
       </table>
     </div>
@@ -431,6 +438,35 @@
       return r.json();
     }
 
+    const ICAO_RE    = /^[A-Z]{4}$/;
+    const ANO_MES_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+    const SB_PAGE    = 1000;   // máximo de linhas por resposta no Supabase (padrão do PostgREST)
+    const SB_MAX     = 5000;   // teto de linhas carregadas de uma vez nas tabelas do dia
+
+    /* Uma página (Range) + total exato, lido do cabeçalho Content-Range. */
+    async function sbFetchPage(path, offset, limit) {
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+        headers: { ...HEADERS, 'Range-Unit': 'items',
+                   'Range': `${offset}-${offset + limit - 1}`, 'Prefer': 'count=exact' },
+      });
+      if (!r.ok) throw new Error(`Supabase HTTP ${r.status}: ${await r.text()}`);
+      const rows  = await r.json();
+      const total = parseInt((r.headers.get('Content-Range') || '').split('/')[1], 10);
+      return { rows, total: Number.isNaN(total) ? offset + rows.length : total };
+    }
+
+    /* Todas as linhas, em páginas de SB_PAGE, até SB_MAX. */
+    async function sbFetchAll(path) {
+      let rows = [], truncated = false;
+      for (let offset = 0; ; offset += SB_PAGE) {
+        const page = await sbFetchPage(path, offset, SB_PAGE);
+        rows = rows.concat(page.rows);
+        if (page.rows.length < SB_PAGE || rows.length >= page.total) break;
+        if (rows.length >= SB_MAX) { truncated = true; break; }
+      }
+      return { rows, truncated };
+    }
+
     /* ── Abas ────────────────────────────────────────────────────────── */
     function showTab(id) {
       document.querySelectorAll('.tab').forEach((t, i) =>
@@ -448,7 +484,7 @@
     let pagChegadas  = 1, pagPartidas  = 1;
     let sortChegadas = { col: 'chegada_iso', asc: true };
     let sortPartidas = { col: 'partida_iso', asc: true };
-    let histAll = [], pagHist = 1;
+    let pagHist = 1;
     let graficoAeroportos = null;
     let routeMap = null;
     let routeLayer = null;
@@ -497,12 +533,21 @@
       return `<span class="badge badge-programado">${s}</span>`;
     }
 
+    function fmtDuracao(ini, fim) {
+      if (!ini || !fim) return '—';
+      const seg = Math.round((new Date(fim) - new Date(ini)) / 1000);
+      if (!(seg >= 0)) return '—';
+      return seg >= 60 ? `${Math.floor(seg / 60)}min ${seg % 60}s` : `${seg}s`;
+    }
+
     function statusPipelineBadge(st) {
       const s = escapeHtml(st || '');
       if (s === 'concluido')   return `<span class="badge badge-realizado">✓ concluído</span>`;
       if (s === 'erro_parcial') return `<span class="badge badge-atrasado">⚠ erro parcial</span>`;
       if (s === 'erro_critico') return `<span class="badge badge-cancelado">✕ erro crítico</span>`;
       if (s === 'sem_dados')    return `<span class="badge badge-programado">— sem dados</span>`;
+      if (s === 'erro_api')     return `<span class="badge badge-cancelado">✕ erro na API</span>`;
+      if (s === 'em_andamento') return `<span class="badge badge-programado">⏳ em andamento</span>`;
       return `<span class="badge">${s}</span>`;
     }
 
@@ -579,10 +624,13 @@
       document.getElementById('meta-bar').textContent =
         `Consultando Supabase para ${escapeHtml(icao)} em ${fmtData(date)}...`;
       try {
-        const [chegadas, partidas] = await Promise.all([
-          sbFetch(`voos?icao_destino=eq.${icao}&data_referencia=eq.${date}&order=chegada_iso.asc&limit=500`),
-          sbFetch(`voos?icao_origem=eq.${icao}&data_referencia=eq.${date}&order=partida_iso.asc&limit=500`),
+        const ic = encodeURIComponent(icao), dt = encodeURIComponent(date);
+        const [chegR, partR] = await Promise.all([
+          sbFetchAll(`voos?icao_destino=eq.${ic}&data_referencia=eq.${dt}&order=chegada_iso.asc,id.asc`),
+          sbFetchAll(`voos?icao_origem=eq.${ic}&data_referencia=eq.${dt}&order=partida_iso.asc,id.asc`),
         ]);
+        const chegadas = chegR.rows, partidas = partR.rows;
+        const limitado = chegR.truncated || partR.truncated;
         chegadasAll = chegadas; partidasAll = partidas;
         pagChegadas = pagPartidas = 1;
         const ap = airports.find(a => a.icao === icao);
@@ -596,12 +644,12 @@
         document.getElementById('card-partidas').textContent = partidas.length;
         document.getElementById('info-cards').style.display  = 'flex';
         try {
-          const exec = await sbFetch('execucoes?order=concluido_em.desc&limit=1');
+          const exec = await sbFetch('execucoes?concluido_em=not.is.null&order=concluido_em.desc&limit=1');
           if (exec?.[0]?.concluido_em)
             document.getElementById('card-pipeline').textContent = fmtDatetime(exec[0].concluido_em);
         } catch {}
         document.getElementById('meta-bar').textContent =
-          `Data: ${fmtData(date)} · ${chegadas.length} chegadas · ${partidas.length} partidas · Clique no cabeçalho para ordenar`;
+          `Data: ${fmtData(date)} · ${chegadas.length} chegadas · ${partidas.length} partidas · Clique no cabeçalho para ordenar${limitado ? ` · ⚠ limitado a ${SB_MAX} linhas por sentido` : ''}`;
         populateAirlineFilter();
         applyFilters();
         
@@ -709,81 +757,126 @@
     }
 
     /* ── Histórico ANAC ──────────────────────────────────────────────── */
+    let histQuery = null, histRows = [], histTotal = 0;
+
     async function loadHistorico() {
       const icao   = (document.getElementById('hist-icao').value || '').trim().toUpperCase();
       const anoMes = document.getElementById('hist-ano-mes').value;
-      if (!icao || !anoMes) {
-        document.getElementById('hist-meta').textContent = 'Informe o ICAO e o mês.';
+      const meta   = document.getElementById('hist-meta');
+      if (!ICAO_RE.test(icao) || !ANO_MES_RE.test(anoMes)) {
+        meta.textContent = 'Informe um ICAO válido (4 letras) e o mês.';
         return;
       }
-      document.getElementById('hist-meta').textContent = `Consultando histórico VRA de ${escapeHtml(icao)} em ${anoMes}...`;
+      histQuery = { icao, anoMes };
+      pagHist = 1;
+      meta.textContent = `Consultando histórico VRA de ${icao} em ${anoMes}...`;
       try {
-        const dados = await sbFetch(
-          `historico_vra?or=(icao_origem.eq.${icao},icao_destino.eq.${icao})` +
-          `&ano_mes=eq.${anoMes}&order=dt_referencia.asc&limit=1000`
-        );
-        histAll = dados; pagHist = 1;
-
-        // Estatísticas
-        const total    = dados.length;
-        const realiz   = dados.filter(f => (f.situacao||'').includes('realiz')).length;
-        const canc     = dados.filter(f => (f.situacao||'').includes('cancel')).length;
-        // Média considerando TODOS os voos realizados (inclui adiantados/negativos)
-        // — antes filtrava só v > 0, o que média apenas os atrasados e inflava o número
-        const atrasos  = dados
-          .filter(f => (f.situacao||'').includes('realiz'))
-          .map(f => f.atraso_partida)
-          .filter(v => v !== null && v !== undefined);
-        const mediaAt  = atrasos.length ? Math.round(atrasos.reduce((a,b)=>a+b,0)/atrasos.length) : null;
-
-        document.getElementById('h-total').textContent   = total;
-        document.getElementById('h-real').textContent    = realiz;
-        document.getElementById('h-real-pct').textContent= total ? `${Math.round(realiz/total*100)}% do total` : '';
-        document.getElementById('h-canc').textContent    = canc;
-        document.getElementById('h-canc-pct').textContent= total ? `${Math.round(canc/total*100)}% do total` : '';
-        document.getElementById('h-atraso').textContent  = mediaAt !== null ? mediaAt : '—';
-        document.getElementById('hist-stats').style.display = 'grid';
-
-        document.getElementById('hist-meta').textContent =
-          `${total} registros · ${escapeHtml(icao)} · ${anoMes}`;
-        renderHistorico();
-      } catch(e) {
-        document.getElementById('hist-meta').textContent = 'Erro: ' + escapeHtml(e.message);
+        await Promise.all([loadHistoricoStats(), loadHistoricoPage()]);
+      } catch (e) {
+        meta.textContent = 'Erro: ' + e.message;
       }
     }
 
-    function setPageH(p) { pagHist = p; renderHistorico(); }
+    /* Estatísticas calculadas no banco (função historico_stats): cobrem o mês inteiro,
+       não só as linhas exibidas. Partidas usam o atraso na partida dos voos que saem do
+       aeroporto; chegadas usam o atraso na chegada dos voos que chegam a ele. */
+    async function loadHistoricoStats() {
+      const { icao, anoMes } = histQuery;
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/historico_stats`, {
+        method: 'POST',
+        headers: { ...HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ p_icao: icao, p_ano_mes: anoMes }),
+      });
+      if (!r.ok) throw new Error(`Supabase HTTP ${r.status}: ${await r.text()}`);
+      const st = (await r.json())[0] || {};
+      const n   = v => Number(v ?? 0);
+      const pct = (a, b) => b ? `${Math.round(a / b * 100)}%` : '—';
+      const min = v => (v === null || v === undefined) ? '—' : `${v} min`;
+      const total = n(st.total);
+
+      document.getElementById('h-total').textContent    = total;
+      document.getElementById('h-real').textContent     = n(st.realizados);
+      document.getElementById('h-real-pct').textContent = total ? `${pct(n(st.realizados), total)} do total` : '';
+      document.getElementById('h-canc').textContent     = n(st.cancelados);
+      document.getElementById('h-canc-pct').textContent = total ? `${pct(n(st.cancelados), total)} do total` : '';
+      document.getElementById('h-pont-p').textContent   = pct(n(st.partidas_pontuais), n(st.partidas_medidas));
+      document.getElementById('h-pont-p-sub').textContent =
+        `até 15 min · mediana ${min(st.partida_mediana)} · p90 ${min(st.partida_p90)} · ${n(st.partidas_medidas)} voos`;
+      document.getElementById('h-pont-c').textContent   = pct(n(st.chegadas_pontuais), n(st.chegadas_medidas));
+      document.getElementById('h-pont-c-sub').textContent =
+        `até 15 min · mediana ${min(st.chegada_mediana)} · p90 ${min(st.chegada_p90)} · ${n(st.chegadas_medidas)} voos`;
+      document.getElementById('hist-stats').style.display = 'grid';
+    }
+
+    async function loadHistoricoPage() {
+      const { icao, anoMes } = histQuery;
+      const { rows, total } = await sbFetchPage(
+        `historico_vra?or=(icao_origem.eq.${icao},icao_destino.eq.${icao})` +
+        `&ano_mes=eq.${anoMes}&order=dt_referencia.asc,id.asc`,
+        (pagHist - 1) * PER_PAGE, PER_PAGE
+      );
+      histRows = rows; histTotal = total;
+      document.getElementById('hist-meta').textContent = `${total} registros · ${icao} · ${anoMes}`;
+      renderHistorico();
+    }
+
+    function setPageH(p) {
+      pagHist = p;
+      loadHistoricoPage().catch(e => {
+        document.getElementById('hist-meta').textContent = 'Erro: ' + e.message;
+      });
+    }
+
+    /* Paginação com janela (a do servidor pode ter centenas de páginas). */
+    function renderPaginationTotal(id, total, page, setter) {
+      const pages = Math.ceil(total / PER_PAGE) || 1;
+      const el = document.getElementById(id);
+      if (pages <= 1) { el.innerHTML = ''; return; }
+      const visiveis = [...new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2]
+        .filter(p => p >= 1 && p <= pages))].sort((a, b) => a - b);
+      let html = `<span>${total} resultados · Página</span>`, anterior = 0;
+      visiveis.forEach(p => {
+        if (p - anterior > 1) html += '<span>…</span>';
+        html += `<button class="page-btn${p === page ? ' active' : ''}" onclick="${setter}(${p})">${p}</button>`;
+        anterior = p;
+      });
+      el.innerHTML = html;
+    }
+
+    const fmtAtraso = v => (v === null || v === undefined) ? '—' : `${v} min`;
 
     function renderHistorico() {
       const tb = document.getElementById('tbody-historico');
-      if (!histAll.length) {
-        tb.innerHTML = '<tr><td colspan="7" class="empty">Nenhum dado histórico encontrado para o período.</td></tr>';
+      if (!histRows.length) {
+        tb.innerHTML = '<tr><td colspan="8" class="empty">Nenhum dado histórico encontrado para o período.</td></tr>';
+        document.getElementById('pag-historico').innerHTML = '';
         return;
       }
-      const slice = histAll.slice((pagHist-1)*PER_PAGE, pagHist*PER_PAGE);
-      tb.innerHTML = slice.map(f => `<tr>
+      tb.innerHTML = histRows.map(f => `<tr>
         <td class="td-flight">${escapeHtml((f.icao_empresa||'') + (f.nr_voo||''))}</td>
         <td><span class="airline-pill">${escapeHtml(f.icao_empresa||'?')}</span></td>
         <td>${escapeHtml(fmtData(f.dt_referencia))}</td>
         <td class="td-muted">${escapeHtml(f.icao_origem||'—')}</td>
         <td class="td-muted">${escapeHtml(f.icao_destino||'—')}</td>
-        <td class="td-time">${f.atraso_partida !== null ? escapeHtml(String(f.atraso_partida)) + ' min' : '—'}</td>
+        <td class="td-time">${escapeHtml(fmtAtraso(f.atraso_partida))}</td>
+        <td class="td-time">${escapeHtml(fmtAtraso(f.atraso_chegada))}</td>
         <td>${situacaoBadge(f.situacao)}</td>
       </tr>`).join('');
-      renderPagination('pag-historico', histAll, pagHist, 'setPageH');
+      renderPaginationTotal('pag-historico', histTotal, pagHist, 'setPageH');
     }
 
     /* ── Pipeline log ────────────────────────────────────────────────── */
     async function loadPipeline() {
       try {
-        const exec = await sbFetch('execucoes?order=concluido_em.desc&limit=20');
+        const exec = await sbFetch('execucoes?order=iniciado_em.desc&limit=20');
         const tb = document.getElementById('tbody-pipeline');
         if (!exec.length) {
-          tb.innerHTML = '<tr><td colspan="6" class="empty">Nenhuma execução registrada.</td></tr>';
+          tb.innerHTML = '<tr><td colspan="7" class="empty">Nenhuma execução registrada.</td></tr>';
           return;
         }
         tb.innerHTML = exec.map(e => `<tr>
-          <td class="td-time">${fmtDatetime(e.concluido_em)}</td>
+          <td class="td-time">${fmtDatetime(e.iniciado_em)}</td>
+          <td class="td-muted">${fmtDuracao(e.iniciado_em, e.concluido_em)}</td>
           <td class="td-muted">${escapeHtml((e.aeroportos_buscados||[]).join(', '))}</td>
           <td>${escapeHtml(String(e.voos_processados ?? '—'))}</td>
           <td>${escapeHtml(String(e.lotes_enviados   ?? '—'))}</td>
@@ -792,7 +885,7 @@
         </tr>`).join('');
       } catch(e) {
         document.getElementById('tbody-pipeline').innerHTML =
-          `<tr><td colspan="6" class="empty">Erro: ${escapeHtml(e.message)}</td></tr>`;
+          `<tr><td colspan="7" class="empty">Erro: ${escapeHtml(e.message)}</td></tr>`;
       }
     }
     
@@ -914,7 +1007,7 @@ function renderGrafico() {
 
     /* ── Init ────────────────────────────────────────────────────────── */
     loadAirports();
-    setInterval(() => { if (currentIcao) loadFlights(); }, 300000);
+    setInterval(() => { if (currentIcao) loadFlights(); }, 1800000); // 30 min (o pipeline roda 4x/dia)
   </script>
 </body>
 </html>

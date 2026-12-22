@@ -1,349 +1,178 @@
 """
-fetch_historico_anac.py — Dados históricos ANAC/VRA + Supabase
-Busca o arquivo VRA (Voo Regular Ativo) do portal de dados abertos da ANAC,
-processa e insere na tabela historico_vra do Supabase.
+fetch_historico_anac.py — VRA/ANAC (histórico mensal) → Supabase (tabela `historico_vra`)
 
-Execução: mensal (1º dia de cada mês via GitHub Actions)
+Baixa o arquivo VRA (Voo Regular Ativo) do mês, filtra pelos aeroportos configurados,
+calcula atrasos e envia em lotes (upsert idempotente).
+
+Execução: mensal (dia 3, via GitHub Actions) ou manual com ANO_MES=AAAA-MM.
 
 Variáveis de ambiente:
-  SUPABASE_URL         → URL do projeto (GitHub Secret)
-  SUPABASE_SERVICE_KEY → secret key / service_role key (GitHub Secret)
-  AIRPORTS             → ICAOs para filtrar (GitHub Variable)
-  ANO_MES              → Período a buscar no formato AAAA-MM
-                         Padrão: mês anterior ao atual
+  SUPABASE_URL, SUPABASE_SERVICE_KEY  → GitHub Secrets (obrigatórias)
+  AIRPORTS            → ICAOs separados por vírgula; vazio = todos de data/airports.json
+  ANO_MES             → período AAAA-MM (padrão: mês anterior)
+  VRA_MESES_RETENCAO  → opcional: apaga meses mais antigos que N meses (0/vazio = mantém tudo)
+  LOG_LEVEL           → INFO (padrão) ou DEBUG
 """
+
+from __future__ import annotations
 
 import csv
 import io
+import logging
 import os
+import re
 import sys
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta
 
 import requests
-from supabase import create_client
-
-# ── Credenciais ───────────────────────────────────────────────────────────────
-
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
-SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
-
-if not SUPABASE_URL or not SUPABASE_KEY:
-    print("[ERRO CRÍTICO] SUPABASE_URL e SUPABASE_SERVICE_KEY são obrigatórios.")
-    sys.exit(1)
-
-db = create_client(SUPABASE_URL, SUPABASE_KEY)
-print(f"Supabase conectado: {SUPABASE_URL}")
-
-# ── Configurações ─────────────────────────────────────────────────────────────
-
-airports_env = os.environ.get("AIRPORTS", "SBCA")
-AIRPORTS     = [a.strip().upper() for a in airports_env.split(",") if a.strip()]
-LOTE         = 500
-
-# Período: usa mês anterior por padrão (o VRA do mês atual fica disponível
-# somente após o fechamento do mês)
-BRT  = timezone(timedelta(hours=-3))
-hoje = datetime.now(BRT)
-
-if os.environ.get("ANO_MES"):
-    ano_mes = os.environ["ANO_MES"].strip()  # ex: 2026-04
-else:
-    primeiro_do_mes = hoje.replace(day=1)
-    mes_anterior    = primeiro_do_mes - timedelta(days=1)
-    ano_mes         = mes_anterior.strftime("%Y-%m")
-
-ano, mes = ano_mes.split("-")
-
-print(f"Período histórico: {ano_mes}")
-print(f"Aeroportos filtrados: {', '.join(AIRPORTS)}")
-
-# ── URL do VRA ────────────────────────────────────────────────────────────────
-
-VRA_URL = (
-    f"https://siros.anac.gov.br/siros/registros/diversos/vra/"
-    f"{ano}/VRA_{ano}_{mes}.csv"
+from common import (
+    BRT,
+    ExecucaoLog,
+    env_int,
+    enviar_em_lotes,
+    get_db,
+    load_airports,
+    make_session,
+    setup_logging,
+    status_final,
+)
+from parsers import (
+    decodificar_vra,
+    deduplicar_vra,
+    mapear_colunas,
+    processar_linha_vra,
 )
 
-# Mapeamento robusto de colunas – chave normalizada e alternativas com encoding
-COLS = {
-    "empresa": [
-        "sigla icao empresa aerea",
-        "sigla icao empresa aÃ©rea",
-        "sigla icao empresa aérea"
-    ],
-    "voo": [
-        "numero voo",
-        "número voo",
-        "nÃºmero voo"
-    ],
-    "origem": [
-        "sigla icao aeroporto origem"
-    ],
-    "destino": [
-        "sigla icao aeroporto destino"
-    ],
-    "dt_ref": [
-        "referencia",
-        "referência",
-        "referÃªncia"
-    ],
-    "partida_prev": [
-        "partida prevista"
-    ],
-    "partida_real": [
-        "partida real"
-    ],
-    "chegada_prev": [
-        "chegada prevista"
-    ],
-    "chegada_real": [
-        "chegada real"
-    ],
-    "situacao": [
-        "situacao voo",
-        "situação voo",
-        "situaÃ§Ã£o voo"
-    ],
-    "motivo": [
-        "justificativa"
-    ]
-}
+log = logging.getLogger("etl.vra")
+
+ON_CONFLICT = "ano_mes,icao_empresa,nr_voo,icao_origem,icao_destino,dt_referencia,partida_prevista"
+COLUNAS_ESSENCIAIS = ("empresa", "voo", "origem", "destino", "partida_prev", "partida_real", "situacao")
 
 
-def _normalize_key(key: str) -> str:
-    """Remove espaços, BOM e coloca em minúsculas para comparação exata."""
-    return key.strip().lower().lstrip('\ufeff')
+class ErroApi(Exception):
+    """Falha ao baixar ou interpretar o arquivo VRA."""
 
 
-def get_col(row: dict, key: str) -> str:
-    """Obtém valor da coluna usando mapeamento tolerante a encoding e espaços."""
-    # Cria um dicionário normalizado da linha para buscas rápidas
-    norm_row = {_normalize_key(k): v for k, v in row.items()}
-    for nome in COLS.get(key, [key]):
-        nn = _normalize_key(nome)
-        if nn in norm_row:
-            val = norm_row[nn]
-            if isinstance(val, str):
-                return val.strip()
-            return str(val) if val is not None else ""
-    return ""
+def periodo(hoje: datetime) -> str:
+    informado = os.environ.get("ANO_MES", "").strip()
+    if informado:
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", informado):
+            raise ErroApi(f"ANO_MES inválido: {informado!r} (use AAAA-MM)")
+        return informado
+    return (hoje.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
 
 
-def parse_dt_anac(dt_str: str) -> str | None:
-    """Converte 'DD/MM/YYYY HH:MM' para ISO UTC."""
-    if not dt_str or len(dt_str) < 16:
-        return None
-    for fmt in ("%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S"):
-        try:
-            dt = datetime.strptime(dt_str.strip(), fmt)
-            return dt.replace(tzinfo=timezone.utc).isoformat()
-        except ValueError:
-            continue
-    return None
-
-
-def diff_minutos(partida_prev: str, partida_real: str) -> int | None:
-    """Calcula atraso em minutos entre horário previsto e real."""
+def baixar_vra(session: requests.Session, ano_mes: str) -> str | None:
+    """Retorna o texto do CSV, ou None se o arquivo ainda não foi publicado (404)."""
+    ano, mes = ano_mes.split("-")
+    url = f"https://siros.anac.gov.br/siros/registros/diversos/vra/{ano}/VRA_{ano}_{mes}.csv"
+    log.info("GET %s", url)
     try:
-        fmt = "%d/%m/%Y %H:%M"
-        dp  = datetime.strptime(partida_prev.strip(), fmt)
-        dr  = datetime.strptime(partida_real.strip(), fmt)
-        return int((dr - dp).total_seconds() / 60)
-    except Exception:
-        return None
-
-
-# ── Busca o arquivo VRA ───────────────────────────────────────────────────────
-
-def baixar_vra() -> list[dict]:
-    url = VRA_URL
-    print(f"\nGET {url}")
-
-    try:
-        r = requests.get(url, timeout=120)
-        print(f"Status Code: {r.status_code}")
-        print(f"Content-Type: {r.headers.get('content-type')}")
-
+        r = session.get(url, timeout=120)
         if r.status_code == 404:
-            print("Não encontrado (404)")
-            return []
-
+            return None
         r.raise_for_status()
-
-        # Tenta decodificar como UTF-8 primeiro; se falhar, usa latin-1
-        try:
-            texto = r.content.decode("utf-8")
-        except UnicodeDecodeError:
-            texto = r.content.decode("latin-1", errors="replace")
-
-        print("\n===== INÍCIO DO ARQUIVO =====")
-        print(texto[:1000])
-        print("===== FIM DA AMOSTRA =====\n")
-
-        reader = csv.DictReader(io.StringIO(texto), delimiter=";")
-
-        # Remove BOM do primeiro nome de coluna, se presente
-        if reader.fieldnames:
-            reader.fieldnames = [
-                fn.lstrip('\ufeff') if fn else fn
-                for fn in reader.fieldnames
-            ]
-
-        print("Colunas encontradas (normalizadas):")
-        for col in reader.fieldnames:
-            print(f"  '{col}'")
-
-        registros = list(reader)
-        print(f"VRA carregado: {len(registros)} linhas brutas")
-
-        if registros:
-            print("\nPrimeiro registro (raw):")
-            for k, v in registros[0].items():
-                print(f"  {k}: {v}")
-
-        return registros
-
-    except Exception as e:
-        print(f"[ERRO] {e}")
-        return []
+    except requests.RequestException as e:
+        raise ErroApi(f"falha ao baixar o VRA: {e}") from e
+    log.info("Baixado: %.1f MB", len(r.content) / 1_048_576)
+    return decodificar_vra(r.content)
 
 
-# ── Processa e filtra registros ───────────────────────────────────────────────
+def processar(texto: str, aeroportos: set[str], ano_mes: str) -> list[dict]:
+    reader = csv.DictReader(io.StringIO(texto), delimiter=";")
+    mapa = mapear_colunas(reader.fieldnames)
+    faltando = [c for c in COLUNAS_ESSENCIAIS if c not in mapa]
+    if faltando:
+        raise ErroApi(
+            f"colunas não reconhecidas no VRA: {faltando}. Cabeçalho: {reader.fieldnames}"
+        )
+    log.debug("Mapa de colunas: %s", mapa)
 
-def processar_vra(linhas: list[dict]) -> list[dict]:
-    resultado = []
-    aeroportos_vistos = set()
-    primeiro_que_passaria = None  # guarda o primeiro registro que passa no filtro
+    total = 0
+    registros = []
+    for row in reader:  # lê em fluxo, sem carregar o arquivo inteiro em listas de dicts
+        total += 1
+        r = processar_linha_vra(row, mapa, ano_mes)
+        if r["icao_origem"] in aeroportos or r["icao_destino"] in aeroportos:
+            registros.append(r)
 
-    for i, row in enumerate(linhas):
-        origem = get_col(row, "origem").upper()
-        destino = get_col(row, "destino").upper()
-
-        # Coleciona para estatística
-        if origem:
-            aeroportos_vistos.add(origem)
-        if destino:
-            aeroportos_vistos.add(destino)
-
-        # Debug pesado apenas nos primeiros registros
-        if i < 10:
-            print(f"\n--- DEBUG REGISTRO {i} ---")
-            print(f"Origem : '{origem}'")
-            print(f"Destino: '{destino}'")
-            print(f"Passaria? {origem in AIRPORTS or destino in AIRPORTS}")
-
-        # Verifica se passa no filtro
-        if origem not in AIRPORTS and destino not in AIRPORTS:
-            continue
-
-        # Primeiro registro que passou
-        if primeiro_que_passaria is None:
-            primeiro_que_passaria = {
-                "indice": i,
-                "origem": origem,
-                "destino": destino,
-                "exemplo": row
-            }
-
-        empresa = get_col(row, "empresa")
-        nr_voo = get_col(row, "voo")
-        dt_ref_str = get_col(row, "dt_ref")
-        partida_prev = get_col(row, "partida_prev")
-        partida_real = get_col(row, "partida_real")
-        chegada_prev = get_col(row, "chegada_prev")
-        chegada_real = get_col(row, "chegada_real")
-        situacao = get_col(row, "situacao")
-        motivo = get_col(row, "motivo")
-
-        dt_ref = None
-        if dt_ref_str:
-            try:
-                for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
-                    try:
-                        dt_ref = datetime.strptime(dt_ref_str.strip(), fmt).date().isoformat()
-                        break
-                    except ValueError:
-                        continue
-            except Exception:
-                pass
-
-        resultado.append({
-            "ano_mes": ano_mes,
-            "icao_empresa": empresa or None,
-            "nr_voo": nr_voo or None,
-            "icao_origem": origem or None,
-            "icao_destino": destino or None,
-            "dt_referencia": dt_ref,
-            "partida_real": parse_dt_anac(partida_real),
-            "chegada_real": parse_dt_anac(chegada_real),
-            "atraso_partida": diff_minutos(partida_prev, partida_real),
-            "atraso_chegada": diff_minutos(chegada_prev, chegada_real),
-            "situacao": situacao.lower() if situacao else None,
-            "motivo_alteracao": motivo or None,
-        })
-
-    print(f"\nTotal de aeroportos distintos encontrados: {len(aeroportos_vistos)}")
-    if aeroportos_vistos:
-        amostra = sorted(aeroportos_vistos)[:50]
-        print(f"Amostra: {amostra}")
-
-    if primeiro_que_passaria:
-        print(f"\nPrimeiro registro que passaria no filtro (índice {primeiro_que_passaria['indice']}):")
-        print(f"  Origem: {primeiro_que_passaria['origem']}")
-        print(f"  Destino: {primeiro_que_passaria['destino']}")
-    else:
-        print("\nNENHUM registro passou no filtro. Verifique se os aeroportos desejados estão no arquivo.")
-
-    print(f"\nRegistros filtrados: {len(resultado)}")
-    return resultado
+    log.info("Linhas no arquivo: %d · passaram no filtro de aeroportos: %d", total, len(registros))
+    if total and not registros:
+        log.warning("Nenhum registro passou no filtro — confira AIRPORTS / data/airports.json.")
+    return registros
 
 
-# ── Inserção no Supabase ──────────────────────────────────────────────────────
-
-linhas_vra = baixar_vra()
-if not linhas_vra:
-    print("\n[AVISO] VRA não disponível para o período. Encerrando.")
-    sys.exit(0)
-#--- evita as duplicações
-registros = processar_vra(linhas_vra)
-
-registros_unicos = {}
-
-for r in registros:
-    chave = (
-        r["ano_mes"],
-        r["icao_empresa"],
-        r["nr_voo"],
-        r["icao_origem"],
-        r["icao_destino"],
-        r["dt_referencia"],
-    )
-    registros_unicos[chave] = r
-
-registros = list(registros_unicos.values())
-
-print(f"Registros após deduplicação: {len(registros)}")
-
-processados = 0
-erros = 0
-
-for i in range(0, len(registros), LOTE):
-    lote = registros[i:i + LOTE]
-    num_lote = i // LOTE + 1
+def limpar_meses_antigos(db, meses: int, hoje: datetime) -> None:
+    if meses <= 0:
+        return
+    ano, mes = hoje.year, hoje.month - meses
+    while mes <= 0:
+        mes += 12
+        ano -= 1
+    corte = f"{ano:04d}-{mes:02d}"
     try:
-        db.table("historico_vra").upsert(
-            lote,
-            on_conflict="ano_mes,icao_empresa,nr_voo,icao_origem,icao_destino,dt_referencia",
-        ).execute()
-        processados += len(lote)
-        print(f"  Lote {num_lote}: {len(lote)} registros enviados/processados")
+        # Uma requisição por mês: o PostgREST corta a resposta no teto de linhas, e um
+        # DELETE truncado não apaga todas as linhas do período.
+        total = 0
+        for alvo in sorted({m for m in _meses_da_tabela(db) if m < corte}):
+            total += len(db.table("historico_vra").delete().eq("ano_mes", alvo).execute().data or [])
+        if total:
+            log.info("Retenção: %d linha(s) de meses anteriores a %s removidas", total, corte)
     except Exception as e:
-        erros += 1
-        print(f"  [ERRO] Lote {num_lote}: {e}")
+        log.warning("Não foi possível aplicar a retenção do histórico: %s", e)
 
-print(f"\nConcluído — {processados} registros históricos enviados/processados.")
-if erros > 0:
-    print(f"[ATENÇÃO] {erros} lote(s) com erro.")
-    sys.exit(1)
-else:
-    sys.exit(0)
+
+def _meses_da_tabela(db) -> list[str]:
+    """Lista os `ano_mes` distintos (poucas dezenas de linhas, cabe numa página)."""
+    res = db.table("historico_vra").select("ano_mes").execute()
+    return sorted({r["ano_mes"] for r in (res.data or []) if r.get("ano_mes")})
+
+
+def main() -> int:
+    setup_logging()
+    db = get_db()
+    aeroportos = load_airports(os.environ.get("AIRPORTS"))
+    hoje = datetime.now(BRT)
+
+    execucao = ExecucaoLog(db, aeroportos)
+    execucao.start()
+    ano_mes = "?"
+
+    try:
+        ano_mes = periodo(hoje)
+        log.info("Período: %s · %d aeroportos", ano_mes, len(aeroportos))
+
+        texto = baixar_vra(make_session(), ano_mes)
+        if texto is None:
+            log.warning("VRA %s ainda não publicado (404).", ano_mes)
+            execucao.finish(0, 0, 0, "sem_dados", f"VRA {ano_mes}: arquivo não publicado (404).")
+            return 0
+
+        registros = deduplicar_vra(processar(texto, set(aeroportos), ano_mes))
+        log.info("Registros após deduplicação: %d", len(registros))
+
+        enviados, lotes, erros = enviar_em_lotes(db, "historico_vra", registros, ON_CONFLICT)
+        status = status_final(enviados, erros)
+        execucao.finish(
+            enviados, lotes, erros, status,
+            f"VRA {ano_mes} | Processados: {enviados} | Lotes: {lotes} | Erros: {erros}",
+        )
+        log.info("Concluído — %d registros em %d lote(s), %d erro(s). Status: %s",
+                 enviados, lotes, erros, status)
+
+        if erros == 0:
+            limpar_meses_antigos(db, env_int("VRA_MESES_RETENCAO", 0), hoje)
+        return 1 if erros else 0
+
+    except ErroApi as e:
+        log.error("%s", e)
+        execucao.finish(0, 0, 1, "erro_api", f"VRA {ano_mes} | {e}")
+        return 1
+    except Exception as e:
+        log.exception("Falha inesperada")
+        execucao.finish(0, 0, 1, "erro_critico", f"VRA {ano_mes} | {type(e).__name__}: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

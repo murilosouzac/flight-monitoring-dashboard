@@ -1,0 +1,26 @@
+name: Keepalive dos workflows agendados
+
+# O GitHub desativa workflows agendados de repositórios públicos após 60 dias sem
+# atividade no repositório. Este workflow reativa os agendamentos duas vezes por mês
+# para que o pipeline não pare em silêncio.
+
+on:
+  schedule:
+    - cron: '0 12 1,15 * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reativar workflows agendados
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wf in update-flights.yml importar-historico.yml keepalive.yml; do
+            gh workflow enable "$wf" --repo "$GITHUB_REPOSITORY"
+          done

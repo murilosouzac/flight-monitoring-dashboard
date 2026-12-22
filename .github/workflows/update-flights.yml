@@ -26,13 +26,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Instalar dependências
-        run: pip install requests supabase
+        run: pip install -r requirements.txt
 
       - name: Buscar SIROS e inserir no Supabase
         run: python scripts/fetch_flights.py
         env:
-          AIRPORTS: ${{ vars.AIRPORTS || 'SBCA,SBGR,SBSP,SBCT,SBGL,SBBR,SBFL,SBPA,SBSV,SBFZ' }}
+          # Vazio = todos os aeroportos de data/airports.json (os mesmos do dashboard)
+          AIRPORTS: ${{ vars.AIRPORTS }}
+          # Dias de voos mantidos na tabela `voos` (0 desativa a limpeza)
+          RETENCAO_DIAS: ${{ vars.RETENCAO_DIAS }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
