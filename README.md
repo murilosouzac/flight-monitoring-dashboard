@@ -30,7 +30,7 @@
 ![HTML5](https://img.shields.io/badge/HTML5-E34F26?style=for-the-badge&logo=html5&logoColor=white)
 ![CSS3](https://img.shields.io/badge/CSS3-1572B6?style=for-the-badge&logo=css3&logoColor=white)
 ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
-![GitHub Pages](https://murilosouzac.github.io/flight-monitoring-dashboard/)
+![GitHub Pages](https://img.shields.io/badge/GitHub_Pages-Live-222222?style=for-the-badge&logo=github&logoColor=white)
 ![Vercel](https://img.shields.io/badge/Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)
 
 </p>
@@ -49,7 +49,7 @@
 <img src="https://img.shields.io/badge/Vercel-Live-black?style=for-the-badge">
 </a>
 
-<a href="https://github.com/murilotecoteco/flight-monitoring-dashboard">
+<a href="https://github.com/murilosouzac/flight-monitoring-dashboard">
 <img src="https://img.shields.io/badge/GitHub-Repository-black?style=for-the-badge">
 </a>
 
@@ -165,18 +165,18 @@ This project was built to explore how far a serverless, zero-cost stack (GitHub 
             │                       │
             └──────────┬────────────┘
                        │
-                  Python ETL
-              (extract, transform,
-               deduplicate, upsert)
+                   Python ETL
+               (extract, transform,
+                deduplicate, upsert)
                        │
                        ▼
-             Supabase PostgreSQL
-            (voos + historico_vra
-              + execucoes log)
+              Supabase PostgreSQL
+             (voos + historico_vra
+               + execucoes log)
                        │
                        ▼
-              Web Dashboard
-          (GitHub Pages / Vercel)
+               Web Dashboard
+           (GitHub Pages / Vercel)
 ```
 
 Two independent workflows feed a shared Supabase database. The real-time pipeline runs four times a day and inserts the current day's flights from the SIROS API. The historical pipeline runs on the 3rd of each month and imports the previous month's VRA file from ANAC, including delay calculations for each flight.
@@ -263,7 +263,7 @@ flight-monitoring-dashboard/
 ## Installation
 
 ```bash
-git clone https://github.com/murilotecoteco/flight-monitoring-dashboard.git
+git clone https://github.com/murilosouzac/flight-monitoring-dashboard.git
 cd flight-monitoring-dashboard
 pip install -r requirements-dev.txt
 pytest -q && ruff check .
@@ -298,8 +298,8 @@ python scripts/fetch_historico_anac.py  # optional: ANO_MES=2026-05
 
 Live on both:
 
-- GitHub Pages
-- Vercel
+- [GitHub Pages](https://murilosouzac.github.io/flight-monitoring-dashboard/)
+- [Vercel](https://sirosdashboard.vercel.app/)
 
 The ETL pipelines run automatically via scheduled GitHub Actions workflows, keeping the dashboard synchronized with the latest available flight data.
 
