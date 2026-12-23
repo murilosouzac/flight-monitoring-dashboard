@@ -41,7 +41,7 @@
 
 <p align="center">
 
-<a href="https://sn-2026-murilosc.github.io/1-A-A-2Tri-MuriloSouzaC/">
+<a href="https://murilosouzac.github.io/flight-monitoring-dashboard/">
 <img src="https://img.shields.io/badge/GitHub%20Pages-Live-blue?style=for-the-badge">
 </a>
 
